@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CMOS 佈局 DRC CMOS Layout DRC</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0b1020;color:#e8ecf8}
+header{padding:20px 16px 8px;max-width:1150px;margin:auto}h1{margin:0;font-size:1.55rem}h1 span{color:#7dd3fc;font-size:1rem}
+.sub{color:#aab4d4;line-height:1.6}.wrap{max-width:1150px;margin:auto;padding:12px 16px 32px}
+.card{background:#151b33;border:1px solid #2a3358;border-radius:14px;padding:16px;margin:12px 0}
+.grid{display:grid;grid-template-columns:1fr;gap:12px}@media(min-width:860px){.grid{grid-template-columns:1fr 360px}}
+button{background:#26315c;color:#e8ecf8;border:1px solid #3b4a85;border-radius:9px;padding:8px 11px;margin:3px;cursor:pointer}
+button.on{background:#1d4ed8;color:#fff}button.primary{background:#15803d;color:#fff}
+.swatch{display:inline-block;width:13px;height:13px;border-radius:3px;vertical-align:-2px;margin-right:5px}
+canvas{width:100%;height:auto;display:block;background:#070b18;border-radius:10px;touch-action:none}
+select,input{background:#0e1430;color:#e8ecf8;border:1px solid #3b4a85;border-radius:8px;padding:8px}
+ul{padding-left:18px;line-height:1.65}.bad{color:#f87171}.good{color:#4ade80}.warn{color:#fbbf24}
+table{width:100%;border-collapse:collapse;font-size:.88rem}td,th{padding:5px;border-bottom:1px solid #28335f;text-align:left}
+.small{color:#93a0c4;font-size:.88rem;line-height:1.6}footer{color:#93a0c4;line-height:1.7}
+.violation{cursor:pointer}.violation:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<header>
+<h1>CMOS 佈局 DRC <span>CMOS Layout DRC</span></h1>
+<p class="sub">多邊形佈局編輯器（拖曳繪製矩形、格點 0.05 µm），即時設計規則檢查：最小寬度、間距、包覆（enclosure）、閘極延伸（overlap/extension），並做連通性萃取（net extraction）與電晶體辨識。</p>
+</header>
+<div class="wrap">
+<div class="card">
+<div id="layers" role="group" aria-label="圖層"></div>
+<div>
+<button id="toolDraw" class="on">✏️ 繪製</button><button id="toolSelect">👆 選取/刪除</button>
+<label class="small">新圖形標籤 <input id="labelInput" size="8" placeholder="VDD / OUT…"></label>
+<button id="preset">載入反相器範例</button><button id="badPreset">載入違規範例</button>
+<button id="undo">復原</button><button id="clear">清空</button>
+<button id="runDrc" class="primary">執行 DRC + 萃取</button>
+</div>
+<p class="small">繪製：在畫布拖曳。選取模式：點圖形刪除。座標單位 µm，畫布 12 × 10 µm。</p>
+</div>
+<div class="grid">
+<section class="card"><canvas id="cv" width="960" height="800"></canvas>
+<p class="small" id="status"></p></section>
+<section>
+<div class="card"><h2>DRC 結果</h2><div id="drcOut"></div></div>
+<div class="card"><h2>萃取：Nets 與電晶體</h2><div id="extractOut"></div></div>
+<div class="card"><h2>圖形清單</h2><div id="shapeList"></div></div>
+</section>
+</div>
+<div class="card"><h2>示意規則（schematic rules）</h2><div id="rulesOut"></div>
+<p class="warn">⚠ 誠實標示：以下為教學用示意規則（約 180 nm 世代量級），<strong>不是</strong>任何晶圓廠的真實 PDK / DRC deck；真實 sign-off 需 foundry 規則檔與合格 EDA 工具。萃取為簡化模型：忽略寄生、基板/井接點電阻、latch-up 與天線效應；ACTIVE 被 POLY 切分的端子以接點位置判定。</p></div>
+<footer class="card"><p><strong>免責聲明：</strong>本網站為非營利教育用途，僅供教學與概念理解，不構成 IC 設計或 tape-out 依據。</p></footer>
+</div>
+<script>
+'use strict';
+const LAYERS={
+  NWELL:{name:'N-Well',color:'rgba(250,204,21,0.20)',stroke:'#facc15',minWidth:1.0,minSpace:1.0},
+  ACTIVE:{name:'Active (OD)',color:'rgba(74,222,128,0.35)',stroke:'#4ade80',minWidth:0.30,minSpace:0.30},
+  POLY:{name:'Poly',color:'rgba(248,113,113,0.45)',stroke:'#f87171',minWidth:0.18,minSpace:0.25},
+  CONTACT:{name:'Contact',color:'rgba(232,236,248,0.85)',stroke:'#e8ecf8',minWidth:0.22,minSpace:0.25},
+  METAL1:{name:'Metal1',color:'rgba(56,189,248,0.40)',stroke:'#38bdf8',minWidth:0.30,minSpace:0.30}
+};
+const RULES={contactEnclosure:0.08,polyExtension:0.15,nwellEnclosure:0.40,grid:0.05};
+let nextId=1;
+function rectShape(layer,x,y,w,h,label){
+  return {id:nextId++,layer,label:label||'',
+    points:[[x,y],[x+w,y],[x+w,y+h],[x,y+h]]};
+}
+function polyShape(layer,points,label){return {id:nextId++,layer,label:label||'',points:points.map(p=>[p[0],p[1]])};}
+/* ---------- computational geometry ---------- */
+function bbox(s){let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
+  s.points.forEach(p=>{x0=Math.min(x0,p[0]);y0=Math.min(y0,p[1]);x1=Math.max(x1,p[0]);y1=Math.max(y1,p[1]);});
+  return {x0,y0,x1,y1,w:x1-x0,h:y1-y0};}
+function polygonArea(points){let a=0;for(let i=0;i<points.length;i++){const p=points[i],q=points[(i+1)%points.length];a+=p[0]*q[1]-q[0]*p[1];}return a/2;}
+function pointInPolygon(pt,points){
+  let inside=false;const x=pt[0],y=pt[1];
+  for(let i=0,j=points.length-1;i<points.length;j=i++){
+    const xi=points[i][0],yi=points[i][1],xj=points[j][0],yj=points[j][1];
+    if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))inside=!inside;
+  }return inside;
+}
+function pointOnSegment(p,a,b){const cr=(p[0]-a[0])*(b[1]-a[1])-(p[1]-a[1])*(b[0]-a[0]);
+  if(Math.abs(cr)>1e-9)return false;
+  return p[0]>=Math.min(a[0],b[0])-1e-9&&p[0]<=Math.max(a[0],b[0])+1e-9&&
+         p[1]>=Math.min(a[1],b[1])-1e-9&&p[1]<=Math.max(a[1],b[1])+1e-9;}
+function pointInOrOn(pt,points){
+  for(let i=0;i<points.length;i++)if(pointOnSegment(pt,points[i],points[(i+1)%points.length]))return true;
+  return pointInPolygon(pt,points);
+}
+function segIntersect(a,b,c,d){
+  const o=(p,q,r)=>{const v=(q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]);return Math.abs(v)<1e-12?0:Math.sign(v);};
+  const o1=o(a,b,c),o2=o(a,b,d),o3=o(c,d,a),o4=o(c,d,b);
+  if(o1!==o2&&o3!==o4)return true;
+  return (o1===0&&pointOnSegment(c,a,b))||(o2===0&&pointOnSegment(d,a,b))||
+         (o3===0&&pointOnSegment(a,c,d))||(o4===0&&pointOnSegment(b,c,d));
+}
+function pointSegDist(p,a,b){
+  const vx=b[0]-a[0],vy=b[1]-a[1],L2=vx*vx+vy*vy;
+  let t=L2?((p[0]-a[0])*vx+(p[1]-a[1])*vy)/L2:0;t=Math.max(0,Math.min(1,t));
+  return Math.hypot(p[0]-(a[0]+t*vx),p[1]-(a[1]+t*vy));
+}
+function segSegDist(a,b,c,d){if(segIntersect(a,b,c,d))return 0;
+  return Math.min(pointSegDist(a,c,d),pointSegDist(b,c,d),pointSegDist(c,a,b),pointSegDist(d,a,b));}
+function edges(points){const e=[];for(let i=0;i<points.length;i++)e.push([points[i],points[(i+1)%points.length]]);return e;}
+function polygonsIntersect(A,B){
+  for(const e1 of edges(A.points))for(const e2 of edges(B.points))if(segIntersect(e1[0],e1[1],e2[0],e2[1]))return true;
+  return pointInOrOn(A.points[0],B.points)||pointInOrOn(B.points[0],A.points);
+}
+function polygonDistance(A,B){
+  if(polygonsIntersect(A,B))return 0;
+  let m=Infinity;
+  for(const e1 of edges(A.points))for(const e2 of edges(B.points))m=Math.min(m,segSegDist(e1[0],e1[1],e2[0],e2[1]));
+  return m;
+}
+function boundaryDistance(A,B){let m=Infinity;
+  for(const e1 of edges(A.points))for(const e2 of edges(B.points))m=Math.min(m,segSegDist(e1[0],e1[1],e2[0],e2[1]));return m;}
+function polygonContains(outer,inner){
+  if(!inner.points.every(p=>pointInOrOn(p,outer.points)))return false;
+  for(const e1 of edges(inner.points))for(const e2 of edges(outer.points)){
+    /* crossing (not merely touching) disqualifies */
+    if(segIntersect(e1[0],e1[1],e2[0],e2[1])){
+      const mid=[(e1[0][0]+e1[1][0])/2,(e1[0][1]+e1[1][1])/2];
+      if(!pointInOrOn(mid,outer.points))return false;
+    }
+  }return true;
+}
+function convexHull(points){
+  const pts=points.slice().sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  if(pts.length<3)return pts;
+  const cross=(o,a,b)=>(a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0]);
+  const lower=[],upper=[];
+  for(const p of pts){while(lower.length>=2&&cross(lower[lower.length-2],lower[lower.length-1],p)<=0)lower.pop();lower.push(p);}
+  for(let i=pts.length-1;i>=0;i--){const p=pts[i];
+    while(upper.length>=2&&cross(upper[upper.length-2],upper[upper.length-1],p)<=0)upper.pop();upper.push(p);}
+  lower.pop();upper.pop();return lower.concat(upper);
+}
+function minWidth(shape){ /* rotating-calipers style: min over hull edge normals of projection span */
+  const hull=convexHull(shape.points);if(hull.length<3)return 0;
+  let best=Infinity;
+  for(let i=0;i<hull.length;i++){
+    const a=hull[i],b=hull[(i+1)%hull.length];
+    let nx=-(b[1]-a[1]),ny=b[0]-a[0];const L=Math.hypot(nx,ny);if(!L)continue;nx/=L;ny/=L;
+    let mn=Infinity,mx=-Infinity;
+    hull.forEach(p=>{const v=p[0]*nx+p[1]*ny;mn=Math.min(mn,v);mx=Math.max(mx,v);});
+    best=Math.min(best,mx-mn);
+  }return best;
+}
+/* ---------- DRC ---------- */
+const EPSG=1e-9;
+function runDRC(shapes){
+  const v=[];
+  const add=(rule,msg,ids)=>v.push({rule,message:msg,shapeIds:ids});
+  shapes.forEach(s=>{
+    const w=minWidth(s),rule=LAYERS[s.layer].minWidth;
+    if(w<rule-EPSG)add('WIDTH',LAYERS[s.layer].name+' #'+s.id+' 寬度 '+w.toFixed(2)+' µm < '+rule+' µm',[s.id]);
+    if(Math.abs(polygonArea(s.points))<1e-9)add('DEGENERATE','圖形 #'+s.id+' 面積為零',[s.id]);
+  });
+  for(let i=0;i<shapes.length;i++)for(let j=i+1;j<shapes.length;j++){
+    const A=shapes[i],B=shapes[j];
+    if(A.layer===B.layer){
+      const d=polygonDistance(A,B),rule=LAYERS[A.layer].minSpace;
+      if(d>EPSG&&d<rule-EPSG)add('SPACING',LAYERS[A.layer].name+' #'+A.id+' 與 #'+B.id+' 間距 '+d.toFixed(2)+' µm < '+rule+' µm',[A.id,B.id]);
+    }
+  }
+  const byLayer=l=>shapes.filter(s=>s.layer===l);
+  byLayer('CONTACT').forEach(c=>{
+    const hosts=shapes.filter(s=>(s.layer==='ACTIVE'||s.layer==='POLY')&&polygonContains(s,c));
+    if(!hosts.length)add('ENCLOSURE','Contact #'+c.id+' 未被 Active/Poly 完整包覆',[c.id]);
+    else if(Math.max.apply(null,hosts.map(h=>boundaryDistance(c,h)))<RULES.contactEnclosure-EPSG)
+      add('ENCLOSURE','Contact #'+c.id+' 在 Active/Poly 內包覆邊距 < '+RULES.contactEnclosure+' µm',[c.id]);
+    const metals=byLayer('METAL1').filter(m=>polygonContains(m,c));
+    if(!metals.length)add('ENCLOSURE','Contact #'+c.id+' 未被 Metal1 完整包覆',[c.id]);
+    else if(Math.max.apply(null,metals.map(m=>boundaryDistance(c,m)))<RULES.contactEnclosure-EPSG)
+      add('ENCLOSURE','Contact #'+c.id+' 在 Metal1 內包覆邊距 < '+RULES.contactEnclosure+' µm',[c.id]);
+  });
+  byLayer('POLY').forEach(poly=>byLayer('ACTIVE').forEach(act=>{
+    if(!polygonsIntersect(poly,act))return;
+    const pb=bbox(poly),ab=bbox(act);
+    /* gate: poly must extend beyond active on the axis it crosses */
+    const extY=Math.min(ab.y0-pb.y0,pb.y1-ab.y1),extX=Math.min(ab.x0-pb.x0,pb.x1-ab.x1);
+    const ext=Math.max(extY,extX);
+    if(ext<RULES.polyExtension-EPSG)
+      add('OVERLAP','Poly #'+poly.id+' 跨越 Active #'+act.id+' 的閘極延伸 '+ext.toFixed(2)+' µm < '+RULES.polyExtension+' µm',[poly.id,act.id]);
+  }));
+  byLayer('ACTIVE').forEach(act=>{
+    byLayer('NWELL').forEach(well=>{
+      if(!polygonsIntersect(act,well))return;
+      if(!polygonContains(well,act))
+        add('ENCLOSURE','Active #'+act.id+' 部分落在 N-Well #'+well.id+' 外（井邊界切過主動區）',[act.id,well.id]);
+      else if(boundaryDistance(act,well)<RULES.nwellEnclosure-EPSG)
+        add('ENCLOSURE','P-Active #'+act.id+' 在 N-Well 內包覆邊距 < '+RULES.nwellEnclosure+' µm',[act.id,well.id]);
+    });
+  });
+  return v;
+}
+/* ---------- connectivity extraction ---------- */
+function extract(shapes){
+  const actives=shapes.filter(s=>s.layer==='ACTIVE'),polys=shapes.filter(s=>s.layer==='POLY');
+  const crossing={}; /* activeId -> poly shape crossing it */
+  actives.forEach(a=>{const p=polys.find(p=>polygonsIntersect(p,a));if(p)crossing[a.id]=p;});
+  const nodes=new Map(); /* nodeKey -> {shape,label} */
+  shapes.forEach(s=>{
+    if(s.layer==='NWELL')return;
+    if(s.layer==='ACTIVE'&&crossing[s.id]){
+      nodes.set(s.id+':A',{shape:s,side:'A'});nodes.set(s.id+':B',{shape:s,side:'B'});
+    }else nodes.set(String(s.id),{shape:s});
+  });
+  const parent={};nodes.forEach((_,k)=>parent[k]=k);
+  const find=k=>{while(parent[k]!==k){parent[k]=parent[parent[k]];k=parent[k];}return k;};
+  const union=(a,b)=>{a=find(a);b=find(b);if(a!==b)parent[a]=b;};
+  function terminalKey(active,contact){
+    if(!crossing[active.id])return String(active.id);
+    const ab=bbox(active),pb=bbox(crossing[active.id]),cb=bbox(contact);
+    const horiz=ab.w>=ab.h;
+    const cC=horiz?(cb.x0+cb.x1)/2:(cb.y0+cb.y1)/2;
+    const pC=horiz?(pb.x0+pb.x1)/2:(pb.y0+pb.y1)/2;
+    return active.id+':'+(cC<pC?'A':'B');
+  }
+  const cond=shapes.filter(s=>s.layer!=='NWELL');
+  for(let i=0;i<cond.length;i++)for(let j=i+1;j<cond.length;j++){
+    const A=cond[i],B=cond[j];
+    if(!polygonsIntersect(A,B))continue;
+    if(A.layer===B.layer&&A.layer!=='ACTIVE'){union(String(A.id),String(B.id));continue;}
+    const pair=[A.layer,B.layer].sort().join('+');
+    if(pair==='ACTIVE+CONTACT'){
+      const act=A.layer==='ACTIVE'?A:B,con=A.layer==='CONTACT'?A:B;
+      union(terminalKey(act,con),String(con.id));
+    }else if(pair==='CONTACT+METAL1'||pair==='CONTACT+POLY'){
+      union(String(A.id),String(B.id));
+    }
+    /* POLY+ACTIVE = gate (insulated, transistor); METAL over ACTIVE/POLY without contact = no connection */
+  }
+  const groups={};
+  nodes.forEach((node,key)=>{const r=find(key);(groups[r]=groups[r]||[]).push(key);});
+  const nets=Object.keys(groups).map(r=>{
+    const keys=groups[r];
+    const labels=[...new Set(keys.map(k=>nodes.get(k).shape.label).filter(Boolean))];
+    return {name:labels.length?labels.join('/'):'NET_'+r.replace(/[^0-9]/g,''),
+      labels,short:labels.length>1,members:keys,
+      shapes:[...new Set(keys.map(k=>nodes.get(k).shape.id))]};
+  });
+  const netOfKey={};nets.forEach(n=>n.members.forEach(k=>netOfKey[k]=n.name));
+  const transistors=actives.filter(a=>crossing[a.id]).map(a=>{
+    const inWell=shapes.some(s=>s.layer==='NWELL'&&polygonContains(s,a));
+    return {type:inWell?'PMOS':'NMOS',activeId:a.id,polyId:crossing[a.id].id,
+      gate:netOfKey[String(crossing[a.id].id)],
+      terminals:[netOfKey[a.id+':A'],netOfKey[a.id+':B']]};
+  });
+  return {nets,transistors,shorts:nets.filter(n=>n.short)};
+}
+/* ---------- presets ---------- */
+function presetInverter(){
+  nextId=1;const s=[];
+  s.push(rectShape('NWELL',1,0.8,9,4.6));
+  s.push(rectShape('ACTIVE',2,2.2,7,1.2));   /* PMOS */
+  s.push(rectShape('ACTIVE',2,7.0,7,1.2));   /* NMOS */
+  s.push(rectShape('POLY',5.0,1.2,0.6,7.8));
+  s.push(rectShape('CONTACT',2.4,2.6,0.4,0.4));
+  s.push(rectShape('CONTACT',8.0,2.6,0.4,0.4));
+  s.push(rectShape('CONTACT',2.4,7.4,0.4,0.4));
+  s.push(rectShape('CONTACT',8.0,7.4,0.4,0.4));
+  s.push(rectShape('CONTACT',5.1,4.6,0.4,0.4)); /* gate contact */
+  s.push(rectShape('METAL1',2.0,2.4,1.6,0.8,'VDD'));
+  s.push(rectShape('METAL1',2.0,7.2,1.6,0.8,'GND'));
+  s.push(rectShape('METAL1',7.6,2.4,1.6,0.8,'OUT'));
+  s.push(rectShape('METAL1',7.6,7.2,1.6,0.8));
+  s.push(rectShape('METAL1',8.4,2.4,0.8,5.6));
+  s.push(rectShape('METAL1',4.7,4.4,1.2,0.8,'IN'));
+  return s;
+}
+function presetBad(){
+  const s=presetInverter();
+  s.push(rectShape('METAL1',2.0,4.0,0.2,1.0));        /* too narrow */
+  s.push(rectShape('METAL1',4.0,7.2,1.0,0.8));        /* spacing to GND metal = 0.4? adjust below */
+  s.push(rectShape('CONTACT',10.6,8.6,0.4,0.4));      /* floating contact, no enclosure */
+  s.push(rectShape('POLY',2.2,7.1,0.4,1.0));          /* poly barely extends over NMOS active */
+  return s;
+}
+/* ---------- UI ---------- */
+const state={shapes:presetInverter(),layer:'METAL1',tool:'draw',violations:[],extraction:null,highlight:[],history:[]};
+const $=id=>document.getElementById(id);
+const VIEW={w:12,h:10};
+function draw(){
+  const cv=$('cv');let g=null;try{g=cv&&cv.getContext?cv.getContext('2d'):null;}catch(e){g=null;}
+  if(!g)return;
+  const sx=cv.width/VIEW.w,sy=cv.height/VIEW.h;
+  g.clearRect(0,0,cv.width,cv.height);g.fillStyle='#070b18';g.fillRect(0,0,cv.width,cv.height);
+  g.strokeStyle='#1b2447';g.lineWidth=1;
+  for(let x=0;x<=VIEW.w;x+=0.5){g.beginPath();g.moveTo(x*sx,0);g.lineTo(x*sx,cv.height);g.stroke();}
+  for(let y=0;y<=VIEW.h;y+=0.5){g.beginPath();g.moveTo(0,y*sy);g.lineTo(cv.width,y*sy);g.stroke();}
+  const order=['NWELL','ACTIVE','POLY','METAL1','CONTACT'];
+  order.forEach(layer=>state.shapes.filter(s=>s.layer===layer).forEach(s=>{
+    g.beginPath();s.points.forEach((p,i)=>i?g.lineTo(p[0]*sx,p[1]*sy):g.moveTo(p[0]*sx,p[1]*sy));g.closePath();
+    g.fillStyle=LAYERS[layer].color;g.fill();
+    g.strokeStyle=state.highlight.includes(s.id)?'#ffffff':LAYERS[layer].stroke;
+    g.lineWidth=state.highlight.includes(s.id)?4:2;g.stroke();
+    if(s.label){const b=bbox(s);g.fillStyle='#fff';g.font='bold 20px system-ui';
+      g.fillText(s.label,(b.x0+0.08)*sx,(b.y0+0.42)*sy);}
+  }));
+  if(state.drag){const d=state.drag;g.strokeStyle='#fff';g.setLineDash([6,4]);
+    g.strokeRect(Math.min(d.x0,d.x1)*sx,Math.min(d.y0,d.y1)*sy,Math.abs(d.x1-d.x0)*sx,Math.abs(d.y1-d.y0)*sy);g.setLineDash([]);}
+}
+function refresh(){
+  state.violations=runDRC(state.shapes);
+  state.extraction=extract(state.shapes);
+  draw();
+  $('status').textContent='共 '+state.shapes.length+' 個圖形；目前圖層 '+LAYERS[state.layer].name+'；工具：'+(state.tool==='draw'?'繪製':'選取/刪除');
+  $('drcOut').innerHTML=state.violations.length
+    ?'<p class="bad">✗ '+state.violations.length+' 項違規（點按高亮）</p><ul>'+
+      state.violations.map((v,i)=>'<li class="violation bad" data-v="'+i+'">['+v.rule+'] '+v.message+'</li>').join('')+'</ul>'
+    :'<p class="good">✓ DRC 通過：無寬度/間距/包覆/延伸違規（示意規則）。</p>';
+  document.querySelectorAll('[data-v]').forEach(el=>el.addEventListener('click',()=>{
+    state.highlight=state.violations[+el.getAttribute('data-v')].shapeIds;draw();}));
+  const ex=state.extraction;
+  $('extractOut').innerHTML=
+    (ex.shorts.length?'<p class="bad">⚠ 短路：'+ex.shorts.map(n=>n.name).join(', ')+'</p>':'')+
+    '<table><tr><th>Net</th><th>圖形</th></tr>'+
+    ex.nets.map(n=>'<tr><td>'+n.name+(n.short?' ⚠':'')+'</td><td>'+n.shapes.map(i=>'#'+i).join(' ')+'</td></tr>').join('')+'</table>'+
+    '<p class="small">電晶體：'+(ex.transistors.length?ex.transistors.map(t=>
+      t.type+'（gate='+t.gate+'，端子='+t.terminals.join(' / ')+'）').join('；'):'無')+'</p>';
+  $('shapeList').innerHTML='<table><tr><th>#</th><th>圖層</th><th>範圍 µm</th><th>標籤</th><th></th></tr>'+
+    state.shapes.map(s=>{const b=bbox(s);return '<tr><td>'+s.id+'</td><td>'+LAYERS[s.layer].name+'</td><td>'+
+      b.x0.toFixed(2)+','+b.y0.toFixed(2)+' → '+b.x1.toFixed(2)+','+b.y1.toFixed(2)+'</td><td>'+(s.label||'')+
+      '</td><td><button data-del="'+s.id+'">刪</button></td></tr>';}).join('')+'</table>';
+  document.querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',()=>{
+    pushHistory();state.shapes=state.shapes.filter(s=>s.id!==+b.getAttribute('data-del'));refresh();}));
+}
+function pushHistory(){state.history.push(JSON.stringify(state.shapes));if(state.history.length>50)state.history.shift();}
+function addShape(layer,x,y,w,h,label){
+  pushHistory();const s=rectShape(layer,x,y,w,h,label);state.shapes.push(s);refresh();return s;
+}
+function buildLayerButtons(){
+  $('layers').innerHTML=Object.keys(LAYERS).map(l=>
+    '<button data-layer="'+l+'" class="'+(state.layer===l?'on':'')+'"><span class="swatch" style="background:'+
+    LAYERS[l].stroke+'"></span>'+LAYERS[l].name+'</button>').join('');
+  document.querySelectorAll('[data-layer]').forEach(b=>b.addEventListener('click',()=>{
+    state.layer=b.getAttribute('data-layer');buildLayerButtons();refresh();}));
+}
+function canvasPos(ev){
+  const cv=$('cv'),r=cv.getBoundingClientRect();
+  const cx=(ev.touches?ev.touches[0].clientX:ev.clientX),cy=(ev.touches?ev.touches[0].clientY:ev.clientY);
+  const snap=v=>Math.round(v/RULES.grid)*RULES.grid;
+  return [snap((cx-r.left)/r.width*VIEW.w),snap((cy-r.top)/r.height*VIEW.h)];
+}
+function bindCanvas(){
+  const cv=$('cv');if(!cv||!cv.addEventListener)return;
+  cv.addEventListener('pointerdown',ev=>{
+    const p=canvasPos(ev);
+    if(state.tool==='select'){
+      const hit=[...state.shapes].reverse().find(s=>pointInOrOn(p,s.points));
+      if(hit){pushHistory();state.shapes=state.shapes.filter(s=>s.id!==hit.id);refresh();}
+      return;
+    }
+    state.drag={x0:p[0],y0:p[1],x1:p[0],y1:p[1]};
+  });
+  cv.addEventListener('pointermove',ev=>{if(state.drag){const p=canvasPos(ev);state.drag.x1=p[0];state.drag.y1=p[1];draw();}});
+  cv.addEventListener('pointerup',ev=>{
+    if(!state.drag)return;const d=state.drag;state.drag=null;
+    const x=Math.min(d.x0,d.x1),y=Math.min(d.y0,d.y1),w=Math.abs(d.x1-d.x0),h=Math.abs(d.y1-d.y0);
+    if(w>=RULES.grid&&h>=RULES.grid)addShape(state.layer,+x.toFixed(2),+y.toFixed(2),+w.toFixed(2),+h.toFixed(2),$('labelInput').value.trim());
+    else draw();
+  });
+}
+$('toolDraw').addEventListener('click',()=>{state.tool='draw';$('toolDraw').classList.add('on');$('toolSelect').classList.remove('on');refresh();});
+$('toolSelect').addEventListener('click',()=>{state.tool='select';$('toolSelect').classList.add('on');$('toolDraw').classList.remove('on');refresh();});
+$('preset').addEventListener('click',()=>{pushHistory();state.shapes=presetInverter();state.highlight=[];refresh();});
+$('badPreset').addEventListener('click',()=>{pushHistory();state.shapes=presetBad();state.highlight=[];refresh();});
+$('clear').addEventListener('click',()=>{pushHistory();state.shapes=[];state.highlight=[];refresh();});
+$('undo').addEventListener('click',()=>{const prev=state.history.pop();if(prev){state.shapes=JSON.parse(prev);refresh();}});
+$('runDrc').addEventListener('click',refresh);
+$('rulesOut').innerHTML='<table><tr><th>圖層</th><th>最小寬度</th><th>最小間距</th></tr>'+
+  Object.keys(LAYERS).map(l=>'<tr><td>'+LAYERS[l].name+'</td><td>'+LAYERS[l].minWidth+' µm</td><td>'+LAYERS[l].minSpace+' µm</td></tr>').join('')+
+  '</table><p class="small">Contact 包覆 ≥ '+RULES.contactEnclosure+' µm（Active/Poly 與 Metal1）；Poly 閘極延伸 ≥ '+RULES.polyExtension+
+  ' µm；P-Active 在 N-Well 內包覆 ≥ '+RULES.nwellEnclosure+' µm。同圖層重疊視為合併，不計間距。</p>';
+buildLayerButtons();bindCanvas();refresh();
+window.__app={runDRC,extract,presetInverter,presetBad,rectShape,polyShape,polygonArea,polygonDistance,
+  polygonContains,pointInPolygon,minWidth,convexHull,bbox,addShape,refresh,state,LAYERS,RULES};
+</script>
+</body>
+</html>
